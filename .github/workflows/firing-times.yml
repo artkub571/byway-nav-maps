@@ -31,6 +31,16 @@ jobs:
         with:
           python-version: '3.12'
 
+      # OpenStreetMap's Overpass servers are sometimes down (6-7 Dec 2026):
+      # start from yesterday's danger areas, replaced only by a real answer.
+      - name: Last good danger areas
+        run: |
+          mkdir -p "$RUNNER_TEMP/firing/raw"
+          if git fetch -q --depth 1 origin firing-data; then
+            git show FETCH_HEAD:raw/danger_areas.json > "$RUNNER_TEMP/firing/raw/danger_areas.json" \
+              || rm -f "$RUNNER_TEMP/firing/raw/danger_areas.json"
+          fi
+
       - name: Snapshot gov.uk firing times and OSM danger areas
         run: python tools/firing/firing.py snapshot --out "$RUNNER_TEMP/firing/raw"
 

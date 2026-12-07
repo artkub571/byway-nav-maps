@@ -103,13 +103,36 @@ def snapshot(out: Path) -> None:
          '(way["military"="danger_area"](area.gb);relation["military"="danger_area"](area.gb);'
          'way["landuse"="military"]["name"~"[Rr]ange|[Tt]raining [Aa]rea"](area.gb);'
          'relation["landuse"="military"]["name"~"[Rr]ange|[Tt]raining [Aa]rea"](area.gb););out geom;')
+    fetch_danger_areas(out / 'danger_areas.json', lambda ep: get(ep, urllib.parse.urlencode({'data': q}).encode()))
+    print(f'{len(keep)} firing publications, {len(seen)} pages saved')
+
+
+def overpass_answer(body: bytes) -> bool:
+    """A real Overpass answer: JSON with danger areas in it. A busy server
+    can answer with an empty body, an error page, or no elements and a
+    "remark" (7 Dec 2026: an empty file stopped the daily build)."""
+    try:
+        j = json.loads(body)
+    except ValueError:
+        return False
+    return isinstance(j, dict) and isinstance(j.get('elements'), list) and bool(j['elements'])
+
+
+def fetch_danger_areas(dest: Path, fetch) -> bool:
+    """Asks each Overpass server in turn; only a real answer replaces [dest].
+    With none, the last good copy (the workflow puts yesterday's there) stays."""
     for ep in OVERPASS:
         try:
-            (out / 'danger_areas.json').write_bytes(get(ep, urllib.parse.urlencode({'data': q}).encode()))
-            break
+            body = fetch(ep)
         except Exception as e:  # noqa: BLE001
             print('overpass failed', ep, e, file=sys.stderr)
-    print(f'{len(keep)} firing publications, {len(seen)} pages saved')
+            continue
+        if overpass_answer(body):
+            dest.write_bytes(body)
+            return True
+        print('overpass gave no danger areas', ep, body[:200], file=sys.stderr)
+    print('danger areas: no server answered;', 'kept the last good copy' if dest.exists() else 'none kept', file=sys.stderr)
+    return False
 
 
 # ----------------------------------------------------------------- build
@@ -310,7 +333,14 @@ def build(raw: Path, out: Path, today: date | None = None) -> dict:
         except ValueError:
             continue
         pages[j.get('base_path') or ''] = j
-    osm = json.loads((raw / 'danger_areas.json').read_text()).get('elements', []) if (raw / 'danger_areas.json').exists() else []
+    osm = []
+    if (raw / 'danger_areas.json').exists():
+        body = (raw / 'danger_areas.json').read_bytes()
+        if not overpass_answer(body):
+            # Never publish firing times with the ranges' areas missing: the
+            # app would lose them from the map until the next good day.
+            raise SystemExit('danger_areas.json is empty or broken (Overpass): not building')
+        osm = json.loads(body)['elements']
     ranges = []
     for rid, name, pub, title_re, centre, radius in RANGES:
         days: dict[str, list[list[int]]] = {}

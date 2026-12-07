@@ -115,3 +115,43 @@ def test_simplify_keeps_closed_rings():
     ring.append(ring[0])
     out = firing._simplify(ring, 25)
     assert out[0] == out[-1] and len(out) >= 8
+
+
+GOOD = json.dumps({'elements': [{'type': 'way', 'tags': {'military': 'danger_area'}, 'geometry': []}]}).encode()
+
+
+def test_overpass_answer_needs_danger_areas():
+    assert firing.overpass_answer(GOOD)
+    # What a busy Overpass server sent on 7 Dec 2026, and its other bad answers.
+    assert not firing.overpass_answer(b'')
+    assert not firing.overpass_answer(b'<html>502 Bad Gateway</html>')
+    assert not firing.overpass_answer(json.dumps({'elements': [], 'remark': 'runtime error: timeout'}).encode())
+
+
+def test_a_bad_answer_keeps_the_last_good_danger_areas(tmp_path):
+    dest = tmp_path / 'danger_areas.json'
+    dest.write_bytes(GOOD)
+
+    def down(ep):
+        if 'overpass-api.de' in ep:
+            raise RuntimeError('HTTP Error 502: Bad Gateway')
+        return b''
+
+    assert not firing.fetch_danger_areas(dest, down)
+    assert dest.read_bytes() == GOOD
+    newer = json.dumps({'elements': [{'type': 'way', 'tags': {'military': 'range'}, 'geometry': []}]}).encode()
+    assert firing.fetch_danger_areas(dest, lambda ep: newer)
+    assert dest.read_bytes() == newer
+
+
+def test_build_refuses_an_empty_danger_areas_file(tmp_path):
+    raw = tmp_path / 'raw'
+    (raw / 'pages').mkdir(parents=True)
+    (raw / 'danger_areas.json').write_text('')
+    try:
+        firing.build(raw, tmp_path / 'firing.json', today=date(2026, 12, 7))
+    except SystemExit as e:
+        assert 'danger_areas.json' in str(e)
+    else:
+        raise AssertionError('built firing times with no danger areas')
+    assert not (tmp_path / 'firing.json').exists()
