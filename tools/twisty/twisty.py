@@ -17,6 +17,11 @@ routing, which favour long stretches of curves away from towns):
   5. A stretch is twisty where the 1 km moving average weight is at least
      T_MIN (0.3, "winding"), for at least L_MIN (2 km); runs less than GAP
      (500 m) apart are joined.
+  6. Each stretch says what it is: "c" the highest class anywhere along the
+     road, and where there is any, "u" the share of the stretch on
+     unclassified roads when "c" is a bigger one, and "w" the share known to
+     be single-track (narrow.py). Apps from before 25 Dec 2026 don't read
+     "u" and "w".
 The app routes "Road fun" legs through the best of these near the line.
 
 Data: © OpenStreetMap contributors, ODbL (Geofabrik extract).
@@ -38,6 +43,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import curvature as C  # noqa: E402
+from narrow import narrow  # noqa: E402
 
 CLASSES = {"trunk": 5, "primary": 4, "secondary": 3, "tertiary": 2, "unclassified": 1}
 UNPAVED = {"unpaved", "gravel", "fine_gravel", "dirt", "earth", "ground", "grass", "mud", "sand", "compacted",
@@ -70,6 +76,7 @@ def extract(pbf: Path, work: Path):
 
 
 def load_ways(path: Path):
+    """[(ref or name, class, points, known to be narrow)] of the paved public roads."""
     ways, skipped = [], Counter()
     with path.open() as f:
         for line in f:
@@ -91,7 +98,7 @@ def load_ways(path: Path):
             c = (ft.get("geometry") or {}).get("coordinates") or []
             if len(c) < 2:
                 continue
-            ways.append((t.get("ref") or t.get("name") or "", CLASSES[hw], np.asarray(c, dtype=float)))
+            ways.append((t.get("ref") or t.get("name") or "", CLASSES[hw], np.asarray(c, dtype=float), narrow(t)))
     print(f"ways: {len(ways)} kept, skipped {dict(skipped)}", flush=True)
     return ways
 
@@ -120,9 +127,11 @@ def _pt(c):
 
 
 def chains(ways):
-    """Joins ways end to end into continuous stretches (lists of lon/lat)."""
+    """Joins ways end to end into continuous stretches: (name, lon/lat
+    points, and for each piece between two points its class and whether it's
+    known to be narrow)."""
     ends = defaultdict(list)
-    for wi, (_, _, c) in enumerate(ways):
+    for wi, (_, _, c, *_) in enumerate(ways):
         ends[_pt(c[0])].append((wi, 0))
         ends[_pt(c[-1])].append((wi, 1))
 
@@ -156,7 +165,7 @@ def chains(ways):
             back.add(p[0])
             wi, e = p[0], 1 - p[1]
         # Walk forward from there.
-        parts, keys, cls = [], Counter(), 0
+        parts, keys, pieces = [], Counter(), []
         cur = (wi, e)
         while cur is not None and cur[0] not in seen:
             w, en = cur
@@ -164,12 +173,12 @@ def chains(ways):
             c = ways[w][2] if en == 0 else ways[w][2][::-1]
             parts.append(c if not parts else c[1:])
             keys[ways[w][0]] += len(c)
-            cls = max(cls, ways[w][1])
+            pieces.append(np.repeat([[ways[w][1], int(ways[w][3])]], len(c) - 1, axis=0))
             nxt = link(w, 1 - en)
             cur = None if nxt is None else (nxt[0], nxt[1])
         coords = np.concatenate(parts) if len(parts) > 1 else parts[0]
         name = next((k for k, _ in keys.most_common() if k), "")
-        yield name, cls, coords
+        yield name, coords, np.concatenate(pieces)
 
 
 def urban_mask(lonlat: np.ndarray, places) -> np.ndarray:
@@ -191,7 +200,7 @@ def urban_mask(lonlat: np.ndarray, places) -> np.ndarray:
 DIAG = {}  # known roads: how their chains scored (for tuning)
 
 
-def stretches(name, cls, coords, places, out, hist):
+def stretches(name, coords, pieces, places, out, hist):
     lat0 = float(coords[:, 1].mean())
     xy = C.to_metres(coords, lat0)
     seg = np.hypot(*np.diff(xy, axis=0).T)
@@ -201,6 +210,9 @@ def stretches(name, cls, coords, places, out, hist):
     w = C.weights_of(s)
     k = 111320.0 * math.cos(math.radians(lat0))
     lonlat = np.column_stack((s[:, 0] / k, s[:, 1] / 110540.0))
+    # The class and width of the piece of road each sample is on.
+    at = np.searchsorted(np.cumsum(seg), np.linspace(0.0, seg.sum(), len(s)), side="left")
+    kind = pieces[np.minimum(at, len(pieces) - 1)]
     urban = urban_mask(lonlat, places)
     n = int(WINDOW / C.STEP)
     ma = np.convolve(w, np.ones(n) / n, mode="same")
@@ -229,14 +241,30 @@ def stretches(name, cls, coords, places, out, hist):
         length = (b - a) * C.STEP
         if length < L_MIN:
             continue
-        out.append({"name": name, "cls": cls, "length": length, "twist": float(w[a:b].mean()),
-                    "lonlat": lonlat[a:b]})
+        out.append({"name": name, "cls": int(pieces[:, 0].max()), "length": length, "twist": float(w[a:b].mean()),
+                    "unclassified": float((kind[a:b, 0] == CLASSES["unclassified"]).mean()),
+                    "narrow": float(kind[a:b, 1].mean()), "lonlat": lonlat[a:b]})
 
 
 def simplify(lonlat: np.ndarray, tol_deg: float = 0.00012):
     from shapely.geometry import LineString
     g = LineString(lonlat).simplify(tol_deg, preserve_topology=False)
     return [[round(x, 5), round(y, 5)] for x, y in g.coords]
+
+
+CLS_NAMES = {v: k for k, v in CLASSES.items()}
+
+
+def road_out(r) -> dict:
+    """One stretch as the app reads it (lib/services/twisty.dart)."""
+    d = {"n": r["name"], "c": CLS_NAMES.get(r["cls"], ""), "l": round(r["length"]), "t": round(r["twist"], 3)}
+    u, w = round(r["unclassified"], 2), round(r["narrow"], 2)
+    if u > 0 and d["c"] != "unclassified":
+        d["u"] = u
+    if w > 0:
+        d["w"] = w
+    d["p"] = simplify(r["lonlat"])
+    return d
 
 
 def build(pbf: Path, out: Path) -> dict:
@@ -246,16 +274,14 @@ def build(pbf: Path, out: Path) -> dict:
     ways = load_ways(roads)
     places = load_places(places_file)
     found, hist, nchains = [], [], 0
-    for name, cls, coords in chains(ways):
+    for name, coords, pieces in chains(ways):
         nchains += 1
-        stretches(name, cls, coords, places, found, hist)
+        stretches(name, coords, pieces, places, found, hist)
     print(f"chains: {nchains}; twisty stretches: {len(found)} in {time.time() - t0:.0f} s", flush=True)
     ma = np.concatenate(hist) if hist else np.zeros(1)
     share = {f">={t}": round(float((ma >= t).mean()), 4) for t in (0.2, 0.3, 0.45, 0.6, 0.8, 1.0)}
-    cls_names = {v: k for k, v in CLASSES.items()}
     found.sort(key=lambda r: -r["length"] * r["twist"])
-    roads_out = [{"n": r["name"], "c": cls_names.get(r["cls"], ""), "l": round(r["length"]),
-                  "t": round(r["twist"], 3), "p": simplify(r["lonlat"])} for r in found]
+    roads_out = [road_out(r) for r in found]
     doc = {"kind": "byway-nav-twisty", "v": 1, "built": date.today().isoformat(),
            "params": {"window_m": WINDOW, "t_min": T_MIN, "l_min_m": L_MIN, "gap_m": GAP, "bins": C.BINS,
                       "sweep": [C.SWEEP_ARM, C.SWEEP_R, C.SWEEP_W], "step_m": C.STEP,
@@ -280,10 +306,12 @@ def build(pbf: Path, out: Path) -> dict:
                                for k, v in DIAG.items()},
         "twist_hist": {f"{lo}-{lo + 0.1:.1f}": sum(1 for r in found if lo <= r["twist"] < lo + 0.1)
                        for lo in (0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9)},
-        "top": [{"n": r["name"] or "(unnamed)", "c": cls_names.get(r["cls"]), "km": round(r["length"] / 1000, 1),
+        "top": [{"n": r["name"] or "(unnamed)", "c": CLS_NAMES.get(r["cls"]), "km": round(r["length"] / 1000, 1),
                  "t": round(r["twist"], 2), "at": [round(float(r["lonlat"][0][1]), 4), round(float(r["lonlat"][0][0]), 4)]}
                 for r in found[:40]],
-        "by_class": dict(Counter(cls_names.get(r["cls"]) for r in found)),
+        "km_narrow": round(sum(r["length"] * r["narrow"] for r in found) / 1000),
+        "km_unclassified": round(sum(r["length"] * r["unclassified"] for r in found) / 1000),
+        "by_class": dict(Counter(CLS_NAMES.get(r["cls"]) for r in found)),
     }
     (out / "stats.json").write_text(json.dumps(stats, indent=1))
     return stats
